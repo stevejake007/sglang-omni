@@ -38,23 +38,21 @@ sgl-omni serve \
   --port 8000
 ```
 
-Stepped `--concurrencies` is a closed-loop client: it never holds more than N in-flight requests, so past-ceiling load is a burst that drains. Keep offered load above `max_running_requests + max_queued_requests` for a duration with open-loop sustained overshoot:
+Stepped `--concurrency` is a closed-loop client: it never holds more than N in-flight requests, so past-ceiling load is a burst that drains. Keep offered load above `max_running_requests + max_queued_requests` for a duration with open-loop sustained overshoot:
 
 ```bash
-python -m benchmarks.eval.benchmark_tts_seedtts \
-  --generate-only --use-existing-server --stream \
+python -m benchmarks run tts/seedtts-en \
+  --stream \
   --model Qwen/Qwen3-TTS-12Hz-0.6B-Base \
-  --port 8000 \
   --max-running-requests 32 \
   --max-queued-requests 16 \
-  --sustained-overshoot \
-  --overshoot-duration-s 10 \
+  --duration 10 \
   --max-samples 64
 ```
 
 Arrivals default to `2 × capacity` (`--request-rate` overrides). Stats are on successes only; artifacts land in `<output-dir>/overshoot/`.
 
-A closed-loop `--concurrencies 16,32,48,64` sweep is still available for comparing healthy vs past-ceiling points, but it does not hold overshoot. Each concurrency writes inspectable artifacts under `<output-dir>/c<N>/`.
+A closed-loop `--concurrency 16,32,48,64` sweep is still available for comparing healthy vs past-ceiling points, but it does not hold overshoot. Each concurrency writes inspectable artifacts under `<output-dir>/c<N>/`.
 
 ## Prefill CUDA graphs
 
@@ -63,16 +61,31 @@ Qwen3-TTS replays prefills as CUDA graphs. Base and CustomVoice use the full bac
 | Knob | Meaning | Default |
 |---|---|---|
 | `--tts_engine.engine.cuda_graph_backend_prefill` | Prefill graph backend (`full`, `breakable` or `disabled`) | `full` on Base and CustomVoice, `breakable` on VoiceDesign |
-| `--tts_engine.engine.cuda_graph_bs_prefill` | Prefill token counts to capture | a ladder from `1` up to the chunked prefill size |
-| `--tts_engine.engine.cuda_graph_max_bs_prefill` | Cap for the ladder | the chunked prefill size |
+| `--tts_engine.engine.cuda_graph_bs_prefill` | Prefill token counts to capture | a ladder from `1` up to the cap |
+| `--tts_engine.engine.cuda_graph_max_bs_prefill` | Cap for the ladder | `8192`, or the chunked prefill size without mixed prefills |
 
 `full` captures the whole prefill transformer, attention included, as one graph per token count. `breakable` captures the layers in segments and runs attention between them. `full` needs the `fa3`, `fa4` or `flashinfer` attention backend. With another attention backend, Base and CustomVoice use `breakable`, and an explicit `full` fails at startup.
 
 On Hopper GPUs the full graph runs its prefill attention on `fa4` and holds every running request, unless you set `--tts_engine.engine.attention_backend`, `--tts_engine.engine.prefill_attention_backend` or an FP8 `--tts_engine.engine.kv_cache_dtype`. Decode keeps its own attention backend.
 
-The ladder reaches the chunked prefill size, which the server picks from the GPU's memory (8192 tokens on an 80 GB GPU), so prefills batched together under load still replay. It starts at `1` because a prompt that is already cached prefills a single token.
+The ladder reaches 8192 tokens, the most a prefill batch holds, so prefills batched together under load still replay. With mixed prefills off it reaches the chunked prefill size, which the server picks from the GPU's memory (also 8192 tokens on an 80 GB GPU). It starts at `1` because a prompt that is already cached prefills a single token.
 
 Opt out with `--tts_engine.engine.cuda_graph_backend_prefill disabled`. The default adds a few seconds of graph capture at startup. Setting `cuda_graph_max_bs_prefill` rebuilds the ladder up to the new cap, and declaring `cuda_graph_bs_prefill` yourself keeps your list as is.
+
+## Decode lookahead and mixed prefills
+
+On NVIDIA GPUs the engine launches each talker step before it reads the previous one. The semantic code, the code predictor and the next decode input run in one CUDA graph per batch size, and every request's sampling values, code history, position and pending text stay in GPU tables. A request that ends takes part in one extra step, whose result is dropped.
+
+A prefill also carries the running requests' next step, so admitting a request does not pause the others. Prompts are then never split into chunks.
+
+| Knob | Meaning | Default |
+|---|---|---|
+| `--tts_engine.factory.async_decode` | Launch a step before reading the previous one | `true`; NVIDIA GPUs with one engine rank |
+| `--tts_engine.factory.mixed_prefill_decode` | Let a prefill carry the running requests | `true`; needs `async_decode` |
+
+When the vocoder runs in the engine's process, a stream's first frame reaches it on the GPU as soon as its prefill is launched, and the vocoder queues its decode behind it. In a process of its own the vocoder gets the first frame once the engine has read it. Set both to `false` to get the step-by-step engine.
+
+A running request that joins a prefill is computed in the prefill graph, which rounds differently from the decode graph, so with a fixed `seed` its audio depends on which requests arrive meanwhile. With `mixed_prefill_decode` set to `false`, 256 seeded 1.7B CustomVoice requests kept their length at 4 concurrent requests, and 97% of them did at 16; with mixed prefills 64% and 25% did. The quality does not change: over 87,040 unseeded clips each at 64 concurrent requests, 0.29% did not match their text with and without the lookahead and mixed prefills.
 
 ## Prefill Admission Coalescing
 
@@ -130,11 +143,11 @@ sgl-omni serve \
   --vocoder.gpu_memory_fraction 0.12
 ```
 
-`--vocoder.process vocoder` composes with it (lower `tts_engine` to 0.72 and give the vocoder 0.15). Six SeedTTS samples at a fixed seed produced identical PCM in both layouts; the extra process costs its CUDA context plus the frontend weights.
+`--vocoder.process vocoder` composes with it (lower `tts_engine` to 0.72 and give the vocoder 0.15). On an H200, every Qwen3-TTS checkpoint takes this three-process layout by default, see [Default replica counts on an H200](../../basic_usage/mps_dp.md#default-replica-counts-on-an-h200). Six SeedTTS samples at a fixed seed produced identical PCM in both layouts; the extra process costs its CUDA context plus the frontend weights.
 
 ## Codec decoding defaults
 
-Streaming decodes run on the stateful incremental codec by default: each follow-up chunk decodes only its fresh frames against per-stream state held in a preallocated arena, and the follow-up workers collect for 4 ms. On NVIDIA, AMD and MUSA GPUs steady-state cohorts also decode asynchronously on a priority stream and replay CUDA graphs whose decode step is `torch.compile`d, which costs about a minute of startup compiling the steady shapes. The left-context decoder remains available as a rollback:
+Streaming decodes run on the stateful incremental codec by default: each follow-up chunk decodes only its fresh frames against per-stream state, held in a preallocated arena when decoding asynchronously, and the follow-up workers collect for 4 ms. On NVIDIA, AMD and MUSA GPUs steady-state cohorts also decode asynchronously on a priority stream and replay CUDA graphs whose decode step is `torch.compile`d, which costs about a minute of startup compiling the steady shapes. The left-context decoder remains available as a rollback:
 
 ```yaml
 stages:
@@ -145,11 +158,13 @@ stages:
 
 `incremental_codec_cuda_graph`, `incremental_codec_compile`, `async_decode` and `followup_batch_wait_ms` are the individual switches. Measured on one H100 80GB at 20 requests per second, three client seeds of roughly 1200 requests each: the default path holds 0.6% to 2.3% of streams underrun against 20.9% for the left-context decoder, with first playable audio at 55 to 58 ms against 82 to 89 ms.
 
-Each stream holds one of `codec_state_slots` (default 64, matching the default `max_running_requests`) while it decodes; streams past the slots decode eagerly on the left-context path. At startup the vocoder logs the decode graphs it captured and warns when the slots are fewer than the streams it may have to hold at once: the engine's `max_running_requests` when the vocoder shares its process, and that times the engine replicas when the vocoder runs in its own process, since requests bind to its replicas round-robin. Raise `--vocoder.factory.codec_state_slots` together with `max_running_requests`.
+With asynchronous stateful decode, each stream holds one of `codec_state_slots` from its first decode to its last, and its last decode comes after its engine slot frees. So the vocoder can hold every request the server admits at once, and `codec_state_slots` defaults to the server's in-flight cap: `max_running_requests` plus `max_queued_requests`, times the engine replicas (128 with the defaults). Requests bind to replicas round-robin with no cap per replica, so each vocoder replica takes the whole cap. Streams past the slots decode eagerly on the left-context path, which costs more per chunk. At startup the vocoder logs the decode graphs it captured and warns when `--vocoder.factory.codec_state_slots` is set below the cap. A server whose `max_queued_requests` is unbounded has no cap to size from, so with asynchronous stateful decode it starts only with `--vocoder.factory.codec_state_slots` set to a positive integer, and warns that streams past those slots decode on the left-context path. A slot takes 2.74 MiB on the 1.7B checkpoints. With the window graphs below, non-streaming requests get as many rows again, so the arena grows by 5.48 MiB for every request the in-flight cap adds. In the default layout the vocoder shares the engine's process and GPU and allocates the arena before the engine measures free memory for its KV pool, so with the default memory fraction most of that memory comes out of the KV pool. A vocoder on its own GPU takes the arena from that GPU instead. Setting `codec_state_slots` below the cap trades that memory against left-context decodes under overload.
 
-Non-streaming requests decode on the same stateful decoder. Each finished request holds one of a second, equal set of `codec_state_slots` reserved for them and steps through the window graphs, with the first decode of a Base request on the tail graphs. A request past the reserved slots waits for one to free instead of decoding eagerly. The startup line reports both sets, so the arena is twice the stream slots' memory. A server whose window graphs fail to capture, or one started with `enable_stateful_codec_decoder: false`, decodes non-streaming requests whole on the whole-utterance graphs instead.
+The cap counts a request until its result, or until the server publishes its abort or failure. The vocoder returns a stream's slot only once it has handled the abort and any decode of the stream already running has finished, so a stream admitted in that moment can find the slots full and decode on the left-context path to its end.
 
-Intel XPU, CPU and Apple MPS decode synchronously by default. For NPU defaults and configuration, see [Ascend NPU baseline](platforms.md#ascend-npu-baseline). To opt in on Intel GPUs, follow the [Qwen3-TTS XPU recipe](../../other_platforms/installation_xpu.md#qwen3-tts-text-to-speech-single-xpu).
+A synchronous stateful decode keeps each stream's state on the stream and allocates no slots, so it needs no `codec_state_slots`. That covers Intel XPU, CPU and Apple MPS, which decode synchronously by default, `async_decode: false`, and deterministic inference. To opt in on Intel GPUs, follow the [Qwen3-TTS XPU recipe](../../other_platforms/installation_xpu.md#qwen3-tts-text-to-speech-single-xpu). The Ascend NPU examples turn asynchronous decode on, so they size their arenas from their own small caps. For NPU defaults and configuration, see [Ascend NPU baseline](platforms.md#ascend-npu-baseline). The left-context rollback above keeps no Codec state at all, so it allocates no slots either, also when its decodes run on the asynchronous workers.
+
+On CUDA with asynchronous stateful decode and the window graphs, non-streaming requests decode on the same stateful decoder, on rows of their own. Each finished request holds one row from its first window replay to its last, with the first decode of a Base request on the tail graphs. A non-streaming request counts in the same in-flight cap as a stream, so the arena keeps as many rows for non-streaming requests as `codec_state_slots`, and the startup line reports both sets. Streams never take those rows, so a non-streaming request never waits for a stream's row and never sends a stream to the left-context path. A replay still decodes at most the largest batch the graphs capture, so the requests past it wait for a later replay, not for a row. With `codec_state_slots` below the cap, a non-streaming request that finds those rows held waits for one to free instead of decoding eagerly. Any other mode decodes non-streaming requests whole, on the whole-utterance graphs where they are captured, and keeps no rows for them. A server whose window graphs fail to capture does the same but keeps its rows allocated.
 
 Each follow-up batch sorts the stateful decoder's cohorts, and the rows within each, by playback deadline: the nearest cohort launches first and its nearest rows fill the first graph-sized group. Left-context decodes keep queue order. The follow-up workers also commit each in-flight cohort as soon as its decode has finished, checked at the top of the worker loop and before each launch, instead of at the next drain.
 
@@ -180,7 +195,7 @@ Dynamic batching can change Qwen3-TTS codec and waveform outputs even when the p
 enable_deterministic_inference: true
 ```
 
-When enabled, the same prompt, reference audio, and seed produce byte-identical PCM across runtime batch sizes. This mode reduces throughput because it serializes reference preprocessing and vocoder decoding and disables both the initial and follow-up vocoder graph-capture paths (`initial_cuda_graph` and `followup_cuda_graph`), so it is disabled by default.
+When enabled, the same prompt, reference audio, and seed produce byte-identical PCM across runtime batch sizes. This mode reduces throughput because it serializes reference preprocessing and vocoder decoding, runs the engine without the decode lookahead and mixed prefills, and disables both the initial and follow-up vocoder graph-capture paths (`initial_cuda_graph` and `followup_cuda_graph`), so it is disabled by default.
 
 ## Optional CuTeDSL decode
 

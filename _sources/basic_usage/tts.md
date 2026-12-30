@@ -17,21 +17,29 @@ model you are serving.
 
 | Model | Incremental audio | Request requirements and model-specific behavior |
 |---|---|---|
+| [Fish Audio Drama 3](../cookbook/fishaudio_drama3.md) | Yes | Text-only or voice cloning with `references` and their transcripts; `previous_takes` for editing; a request `seed` is refused |
+| [Fish Audio Realtime1-Mini](../cookbook/fishaudio_realtime1_mini.md) | Via S2-Pro | Spoken turns on `/v1/realtime` |
 | [Fish Speech S2-Pro](../cookbook/fishaudio_s2_pro.md) | Yes | Text-only or voice cloning with `references` |
 | [Qwen3-TTS Base](../cookbook/qwen3_tts.md) | Yes | Reference audio or a precomputed speaker embedding |
 | [Qwen3-TTS CustomVoice](../cookbook/qwen3_tts.md#customvoice) | Yes | Built-in speakers; 1.7B supports instruction control |
 | [Qwen3-TTS VoiceDesign](../cookbook/qwen3_tts.md) | Yes | `task_type: "VoiceDesign"` and non-empty `instructions`; checkpoint `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` uses `examples/configs/qwen3_tts_1_7b_voicedesign.yaml` |
 | [Fun-CosyVoice3](../cookbook/fun_cosyvoice3.md) | Yes | One reference clip; cloning, cross-lingual and instruction modes |
+| [GPT-SoVITS](../cookbook/gpt_sovits.md) | Yes | One 3 to 10 second reference clip and its transcript are required; Chinese, English or mixed text; 32 kHz for v2, v2Pro and v2ProPlus, 48 kHz for V5 |
+| [VoxCPM](../cookbook/voxcpm.md) | Yes | VoxCPM 1.0, 1.5 and 2, each with its own config; optional reference; only VoxCPM2 clones without a transcript |
 | [MOSS-TTS](../cookbook/moss_tts.md) | Yes | Optional reference and model-specific duration control |
 | [MOSS-TTS Local](../cookbook/moss_tts_local.md) | Yes | Optional reference; 48 kHz output |
 | [Higgs TTS](../cookbook/higgs_tts.md) | Yes | Optional reference, inline control tokens |
 | [Voxtral TTS](../cookbook/voxtral_tts.md) | Yes | Named preset voices; no reference cloning |
 | [dots.tts](../cookbook/dots_tts.md) | Yes | Reference audio and transcript; MeanFlow and SOAR have different settings |
+| [FireRedTTS3](../cookbook/firered_tts3.md) | Yes | Base uses a reference clip and transcript; Instruct supports voice design and editing; Speaker provides text-only synthesis and optional dual-stream decoding |
 | [Ming-Omni-TTS](../cookbook/ming_tts.md) | Yes | Optional reference and transcript; `initial_codec_chunk_frames` is rejected |
 | [Ming-3.0-TTS](../cookbook/ming3_tts.md) | CUDA; CPU decodes a complete waveform | Optional reference; the Tiny and 0.5B checkpoints handle `ref_text` differently |
 | [Ming-3.0 audio](../cookbook/ming3_audio.md) | See cookbook | Speech uses one reference clip and its transcript |
 | [Zonos2](../cookbook/zonos2.md) | Yes | Reference cloning and model-specific chunk configuration |
-| [Zonos3](../cookbook/zonos3.md) | Yes | Optional reference clip; no transcript needed |
+| [Zonos3](../cookbook/zonos3.md) | Yes | ZONOS3-Mini and ZONOS3-Small; optional reference audio, no transcript needed |
+| [Irodori-TTS](../cookbook/irodori_tts.md) | No | Japanese; optional reference clip without transcript, or a Voice caption; `instructions` is the Style caption |
+| [Audar-TTS-V1 Turbo](https://github.com/sgl-project/sglang-omni/blob/main/sglang_omni/models/audar_tts/README.md) | No | Arabic and English; one 5 to 15 second reference clip and its transcript; launch with `examples/configs/audar_tts_turbo.yaml` |
+| [MiniCPM-o](../cookbook/minicpm_o_4_5.md#text-to-speech) | No | Omni model with a default voice; optional `ref_audio` as a base64 data URI |
 | [AuK](../cookbook/auk.md) | No | Serial, non-streaming engine; `stage_params.auk_engine.gen_seconds` is required for speech |
 
 Ming-Omni-TTS sets its first and steady chunk cadence through the
@@ -510,6 +518,7 @@ These fields are accepted by the shared speech endpoint. Model support and defau
 | `input` | string | (required) | Text to synthesize |
 | `voice` | string | `"default"` | Preset or uploaded voice identifier |
 | `response_format` | string | `"wav"` | Output audio format: `wav`, `mp3`, `flac`, `pcm`, `aac`, or `opus`. Explicit values override the default in every mode. HTTP streaming accepts only `wav` or `pcm` |
+| `sample_rate` | int | `null` | Requested output rate in Hz for the Python server, from `7350` to `192000` subject to the format's encoder limits. For example, pass `8000` for 8 kHz |
 | `speed` | float | `1.0` | Playback speed multiplier from `0.25` to `4.0` |
 | `stream` | bool | `false` | Enable raw WAV streaming by default. Set `response_format="pcm"` for raw PCM, or `stream_format="sse"` for SSE events |
 | `stream_format` | string | `"audio"` | Streaming transport: `audio` returns raw WAV or PCM bytes when streaming is enabled; `sse` enables SSE even when `stream` is omitted or false. SSE uses data-only `message` events by default. The server startup flag `--enable-speech-sse-named-events` selects the framing and error type shown in the [SSE Event Framing table](#sse-event-framing) |
@@ -534,6 +543,10 @@ These fields are accepted by the shared speech endpoint. Model support and defau
 | `seed` | int | `null` | Model-specific. Qwen3-TTS Base accepts request-scoped seed, Voxtral TTS currently rejects seed |
 | `stage_params` | object | `null` | Model-specific stage overrides; see the model cookbook |
 | `return_spec_tokens_details` | bool | `false` | With a speculative draft, return this request's acceptance statistics: `X-SGLang-Omni-Spec-*` headers on buffered audio, `sglext.spec_tokens_details` on `speech.audio.done` and on the raw audio outcome |
+
+The Python server also accepts `sample_rate` in batch defaults, batch items, and WebSocket session configuration. WAV and PCM accept any rate in the supported range. FLAC rates above `65535` Hz must be divisible by 10. AAC and MP3 accept rates supported by their encoders, and explicit Opus output uses `48000` Hz. The server rejects unsupported explicit rates before synthesis.
+
+Omitting `sample_rate` uses the model's native rate where the encoder supports it. Compressed encoders may adapt that rate, such as Opus playback at 48 kHz. WAV headers, HTTP `X-Sample-Rate`, batch result `sample_rate`, and WebSocket `audio.start.sample_rate` report the delivered rate.
 
 ## Error Handling
 
